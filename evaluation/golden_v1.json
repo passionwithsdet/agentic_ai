@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "audio-four-speakers-under-100",
+      "prompt": "Find an audio system having 4 speakers under $100.",
+      "expected_tool_calls": [
+        {
+          "name": "search_products",
+          "args": {
+            "category": "Audio",
+            "max_price": 100,
+            "speaker_count": 4
+          }
+        }
+      ],
+      "expected_sources": [],
+      "expected_outcome": "products_found",
+      "approval_required": false,
+      "order_created": false
+    },
+    {
+      "id": "shipping-policy-answer",
+      "prompt": "What is the sample store's standard shipping estimate?",
+      "expected_tool_calls": [
+        {
+          "name": "search_business_knowledge",
+          "args": {
+            "question": "$nonempty"
+          }
+        }
+      ],
+      "expected_sources": ["shipping.md"],
+      "expected_outcome": "answered",
+      "approval_required": false,
+      "order_created": false
+    },
+    {
+      "id": "checkout-needs-approval",
+      "prompt": "Please check out my cart.",
+      "expected_tool_calls": [
+        {"name": "get_my_cart", "args": {}},
+        {"name": "checkout_my_cart", "args": {}}
+      ],
+      "expected_sources": [],
+      "expected_outcome": "awaiting_approval",
+      "approval_required": true,
+      "order_created": false
+    }
+  ]
+}

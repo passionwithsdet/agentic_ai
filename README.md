@@ -1,62 +1,143 @@
 # Agentic AI E-commerce Learning Project
 
-Build a focused e-commerce assistant that uses validated business tools to help customers discover products, manage carts, and look up orders. The long-term learning goal is to connect those workflows to one observable, testable AI agent; the current codebase is the working API and commerce foundation, not yet an AI agent.
+A runnable Python commerce API and single-agent learning project. The agent uses validated database tools, MCP, PostgreSQL-backed conversation checkpoints, and policy RAG; it cannot place an order without explicit approval of the exact cart shown to the customer. Payments are simulated, and the sample policies are synthetic.
 
 ## 1. Goal
 
-Deliver a runnable learning project that demonstrates:
-
-- Relational customer, product, cart, and order data with enforced ownership and inventory rules.
-- Working commerce APIs, including secure customer access and simulated checkout.
-- A future single-agent workflow that uses tools instead of inventing business facts.
-- Observable, repeatable tests and evaluations for tool choice, task completion, and grounded answers.
-
-Real payment processing and production deployment are out of scope.
+- Maintain relational customer, product, cart, and order data with enforced ownership, inventory, and checkout rules.
+- Expose the commerce flows through an authenticated FastAPI API and a tool-using LangGraph agent.
+- Keep agent responses grounded in catalog data and curated policy documents.
+- Make database reset, sample-data creation, PostgreSQL concurrency tests, and agent evaluations repeatable.
 
 ## 2. Tech stack
 
 | Area | Technology | Status |
 |---|---|---|
-| Language | Python 3.12 | In use |
-| API | FastAPI, Pydantic | In use |
-| Relational database / ORM | PostgreSQL 16, SQLAlchemy 2, psycopg 3 | In use |
-| Authentication | OAuth2 password flow, PyJWT (HS256), Argon2 via pwdlib | In use |
-| Local environment | Docker Compose | In use |
-| Tests / CI | Pytest, FastAPI TestClient, HTTPX, GitHub Actions | In use; API tests use SQLite |
-| Structured logs | Python logging with JSON output and request IDs | In use |
-| LLM and agent | OpenAI, LangChain, LangGraph | To do |
-| Tool protocol | MCP / FastMCP | To do |
-| Knowledge retrieval | LangChain ingestion/retrieval, PostgreSQL pgvector, OpenAI embeddings | To do |
-| Tracing and evaluation | LangSmith, golden dataset, deterministic checks, judge calibration | To do |
+| Language / API | Python 3.12, FastAPI, Pydantic | Implemented |
+| Relational database / ORM | PostgreSQL 16, SQLAlchemy 2, psycopg 3 | Implemented |
+| Authentication | OAuth2 password flow, PyJWT (HS256), Argon2 via pwdlib | Implemented |
+| LLM / workflow | OpenAI, LangChain, LangGraph | Implemented; live model calls require an API key |
+| Native tools | Validated LangChain tools backed by commerce services/repositories | Implemented |
+| Tool protocol | MCP Python SDK, LangChain MCP adapter, stdio server | Implemented |
+| Knowledge retrieval | LangChain, OpenAI embeddings, PostgreSQL pgvector | Implemented |
+| Tests / CI | Pytest, SQLite unit/API tests, PostgreSQL integration tests, GitHub Actions | Implemented |
+| Evaluation | Versioned golden scenarios and deterministic trajectory/outcome scoring | Implemented |
+| Local environment | Docker Compose, JSON structured logs | Implemented |
+| Optional tracing | LangSmith | Not configured |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C[Customer / API client] -->|Bearer token| API[FastAPI]
+    API --> AUTH[Auth and customer scope]
+    API -->|chat or approval| GRAPH[LangGraph workflow]
+    GRAPH <--> MODEL[OpenAI chat model]
+    GRAPH --> NATIVE[Validated native tools]
+    NATIVE --> SERVICES[Commerce services]
+    SERVICES --> REPOS[Repositories]
+    REPOS --> DB[(PostgreSQL commerce tables)]
+    GRAPH --> MCPCLIENT[LangChain MCP client]
+    MCPCLIENT -->|stdio| MCPSERVER[MCP server]
+    MCPSERVER --> REPOS
+    GRAPH --> RAG[Knowledge retrieval tool]
+    RAG --> VECTORS[(pgvector policy chunks)]
+    RAG --> EMBED[OpenAI embeddings]
+    GRAPH --> CHECKPOINT[(PostgreSQL conversation checkpoints)]
+    GRAPH -->|checkout request| INTERRUPT[Approval interrupt]
+    INTERRUPT -->|preview + fingerprint| C
+    C -->|approve / decline| API
+```
+
+**Component responsibilities**
+
+- **FastAPI and auth** validate HTTP input, authenticate the customer, and bind the authenticated customer ID to agent tools. The model never supplies a customer ID.
+- **LangChain** supplies the chat-model interface and structured tool schemas; its MCP adapter turns remote MCP tools into callable agent tools.
+- **LangGraph** controls the agent loop, bounded tool execution, persistent thread state, and the checkout interrupt/resume lifecycle.
+- **Native tools** call the existing commerce service/repository code for product search, customer-owned orders/carts, and checkout. These are ordinary in-process tools; they do not have to be MCP tools.
+- **MCP** provides a standard protocol boundary for product details, the shipping-policy resource, and the product-finder prompt. Cart and checkout remain native tools so the workflow can bind customer identity and enforce approval directly.
+- **RAG** embeds curated `knowledge/*.md` documents, retrieves relevant passages from pgvector, and returns source names for answers. It is for policy/document knowledge, not the live catalog or order state.
+- **PostgreSQL** stores commerce records, LangGraph checkpoints, and pgvector collections. Checkpoint thread IDs include the authenticated customer ID so one customer's history cannot be loaded as another customer's.
+
+## Supported workflows and use cases
+
+| Workflow / use case | Typical request | What happens |
+|---|---|---|
+| Customer registration and sign-in | Create an account, then log in | Password is hashed; login returns a bearer token. Protected routes use that token. |
+| Product discovery | “Find an audio system with 4 speakers under $100” | The agent maps constraints to `search_products`; SQL filters verified category, price, keywords, and `speaker_count`. The sample catalog returns `AUD-1003`. Unknown specifications remain null and are not inferred. |
+| Product detail lookup | “What are the details for SKU AUD-1003?” | The agent can use the MCP `get_product_details` tool, which reads structured catalog data. |
+| Order lookup | “Where is order ORD-2026-1001?” | The customer-bound `get_my_order` tool returns only an order owned by the authenticated customer. No live carrier tracking is connected. |
+| Cart management | “Add two of product 1 to my cart” or “remove product 1” | Native tools read/change only the authenticated customer's cart and enforce positive quantities and available inventory. |
+| Policy question | “What is the sample standard shipping estimate?” | `search_business_knowledge` retrieves matching policy passages from pgvector; the answer should cite returned source names. The current policy files are synthetic training fixtures. |
+| Checkout | “Check out my cart” | The graph shows the exact cart and a fingerprint, pauses, and waits for a separate approval/decline request. Approval is rejected if the cart changed; checkout then rechecks inventory and uses the existing atomic/idempotent service. |
+| Unsupported or underspecified request | “Does this speaker have a 4-speaker surround system?” when that field is unknown | The agent should use available evidence or ask a clarifying question; it must not fabricate a specification. |
+
+These are commerce workflows, not a general-purpose web-search agent. Payment processing, returns/refunds execution, carrier tracking, product recommendations from external data, and real policy commitments are not implemented.
+
+### HTTP API workflow reference
+
+| Method and route | Auth | Workflow |
+|---|---|---|
+| `POST /api/customers` | Public | Register a customer. |
+| `POST /api/auth/token` | Public | Verify credentials and issue a bearer token. |
+| `GET /api/products` | Public | Search by `category`, `max_price`, `speaker_count`, `keywords`, and `limit`. |
+| `GET /api/customers/{email}` | Bearer | Read the signed-in customer's own profile. |
+| `GET /api/orders/{order_number}` | Bearer | Read an order owned by the signed-in customer. |
+| `GET /api/cart` | Bearer | Read the customer's cart and total. |
+| `POST /api/cart/items` | Bearer | Add a product and quantity. |
+| `PUT /api/cart/items/{product_id}` | Bearer | Set the cart-line quantity. |
+| `DELETE /api/cart/items/{product_id}` | Bearer | Remove a cart line. |
+| `POST /api/checkout` | Bearer | Direct API checkout with `confirm: true` and an `Idempotency-Key` header. |
+| `POST /api/agent/chat` | Bearer | Run a natural-language turn; accepts an optional `thread_id`. |
+| `POST /api/agent/approve` | Bearer | Approve or decline the pending cart preview using its fingerprint. |
+
+Direct commerce routes call services without an LLM. Agent routes use the graph and may choose among the following tools:
+
+| Tool | Purpose |
+|---|---|
+| `search_products` | Structured catalog filters, including speaker count. |
+| `commerce_get_product_details` (MCP) | Look up a product by SKU. |
+| `get_my_order` | Look up only the authenticated customer's order. |
+| `get_my_cart`, `add_to_my_cart`, `set_my_cart_quantity`, `remove_from_my_cart` | Read or modify only that customer's cart. |
+| `checkout_my_cart` | Request checkout; the graph intercepts it and pauses for human approval instead of executing it as a normal tool. |
+| `search_business_knowledge` | Retrieve policy passages and source metadata from pgvector. |
 
 ## 3. Completed
 
-- PostgreSQL schema and repeatable sample data: 5 customers, 10 products, 6 orders, and 11 order items. `init`/`seed` are repeatable; `reset --yes` recreates the database.
-- Product search/filtering and customer registration/login. Passwords are Argon2-hashed; JWTs expire after 30 minutes.
-- Customer-scoped profile and order lookup, plus per-customer cart view/add/update/remove APIs.
-- Simulated checkout with explicit confirmation, stock/price revalidation, atomic order/inventory/cart updates, payment-decline simulation, and idempotent retries.
-- JSON request/business logs with request correlation IDs; sensitive credentials and raw URLs are omitted.
-- 11 API tests covering the main registration, access-control, cart, and checkout flows.
+- PostgreSQL schema, foreign keys, uniqueness/check constraints, and repeatable sample data: 5 customers, 11 products, 6 orders, and 11 order items. Products have an optional `speaker_count`; unspecified facts remain `null`.
+- Registration/login, hashed passwords, JWT authentication, customer-owned profiles/orders/carts, catalog search, and simulated checkout.
+- Cart/checkout logic in service and repository modules, exposed as customer-bound validated tools. Checkout rechecks stock and price, updates inventory/order/cart atomically, supports idempotent retries, and handles conflicts.
+- A single LangGraph agent with native commerce tools, MCP tools, RAG retrieval, bounded tool rounds, and PostgreSQL conversation checkpoints. Checkpoint IDs are scoped to the authenticated customer.
+- Agent API endpoints: `POST /api/agent/chat` and `POST /api/agent/approve`. Checkout pauses with a cart preview; approval includes a fingerprint, and any cart change invalidates that preview.
+- MCP server provides product details, a shipping-policy resource, and a product-finder prompt. The agent starts it over stdio.
+- Synthetic shipping, returns, and warranty documents, repeatable pgvector ingestion, and source-returning knowledge search.
+- Versioned golden scenarios for product search, policy retrieval, and checkout approval; an offline deterministic evaluator scores tool selection/arguments, outcome, sources, and approval safety.
+- JSON request/business logs with request IDs. Credentials, customer emails, tokens, and raw URLs are not logged.
 
-## 4. To do
+The synthetic catalog includes `AUD-1003`, a four-speaker audio system priced at $89.99, so the example request “Find an audio system having 4 speakers under $100” can match a verified structured product record. Other products keep unknown speaker counts as `null`; the agent must not infer them from product names.
 
-1. Add PostgreSQL-backed API integration tests, including concurrent checkout and additional invalid-input cases; consider Alembic for future schema migrations.
-2. Move commerce rules into service/repository modules and expose them as validated native agent tools.
-3. Build the single-agent OpenAI/LangChain and LangGraph workflow, including conversation checkpoints, bounded failures, and explicit checkout approval.
-4. Add an MCP server/client with business tools, a resource, and a prompt.
-5. Add curated policy/product documents, RAG ingestion and retrieval with pgvector, and source-grounded answers.
-6. Build a versioned evaluation harness with golden scenarios, deterministic checks, trajectory/RAG measures, and judge calibration against human labels.
-7. Add optional LangSmith tracing and evaluation reports once the agent workflows exist.
+## Run locally
 
-## Run with Docker Compose
+Use Python 3.12 and Docker Compose. Copy `.env.example` to `.env`, set a random `JWT_SECRET_KEY`, and optionally add `OPENAI_API_KEY` for live agent/RAG calls:
 
 ```bash
 docker compose up --build
 ```
 
-Compose starts PostgreSQL, creates the schema, loads the sample data, and serves the API at <http://localhost:8000>. Interactive API documentation is at <http://localhost:8000/docs>.
+Compose starts PostgreSQL with pgvector, creates the schema and sample data, and serves the API at <http://localhost:8000>. Interactive API documentation is at <http://localhost:8000/docs>. Without an OpenAI key, commerce APIs work normally and agent chat returns `503` with a clear configuration message.
 
-Create a customer, then use the email and password to request a JWT access token:
+To run the API without Compose:
+
+```bash
+python -m pip install -r requirements.txt
+export DATABASE_URL=postgresql+psycopg://commerce:commerce@localhost:5433/commerce
+export JWT_SECRET_KEY=replace-this-with-a-random-secret-at-least-32-characters-long
+export OPENAI_API_KEY=... # Optional; required for live agent and embedding calls
+python -m app.manage init
+uvicorn app.main:app --reload --no-access-log
+```
+
+The seeded accounts use `DemoCustomer2026!`. Product search is public; cart, order, checkout, and agent endpoints require a bearer token. Create a customer and request a token:
 
 ```bash
 curl -X POST http://localhost:8000/api/customers \
@@ -67,94 +148,85 @@ curl -X POST http://localhost:8000/api/auth/token \
   -d 'username=new.customer@example.com&password=ChooseAStrongPass2026!'
 ```
 
-Use the returned `access_token` as a bearer token for customer and order lookups. The seeded accounts use `DemoCustomer2026!`:
+## Agent, MCP, and RAG walkthrough
+
+Start a conversation with an optional client-generated thread ID:
 
 ```bash
-curl 'http://localhost:8000/api/products?category=Audio&max_price=150'
-curl http://localhost:8000/api/customers/maya.chen@example.com \
-  -H 'Authorization: Bearer <access_token>'
-curl http://localhost:8000/api/orders/ORD-2026-1001 \
-  -H 'Authorization: Bearer <access_token>'
-```
-
-The sample dataset contains five customers, ten products, six orders, and their line items. The seed operation can be safely rerun; existing matching customers, products, and orders are preserved.
-
-## Cart and simulated checkout
-
-All cart and checkout endpoints require the signed-in customer's bearer token. Find product IDs with `GET /api/products`, then manage only that customer's cart:
-
-```bash
-curl http://localhost:8000/api/cart \
-  -H 'Authorization: Bearer <access_token>'
-curl -X POST http://localhost:8000/api/cart/items \
+curl -X POST http://localhost:8000/api/agent/chat \
   -H 'Authorization: Bearer <access_token>' \
   -H 'Content-Type: application/json' \
-  -d '{"product_id":1,"quantity":2}'
-curl -X PUT http://localhost:8000/api/cart/items/1 \
-  -H 'Authorization: Bearer <access_token>' \
-  -H 'Content-Type: application/json' \
-  -d '{"quantity":3}'
+  -d '{"message":"Find audio under $100 with 4 speakers","thread_id":"product-search-1"}'
 ```
 
-Checkout requires explicit `confirm: true` and a unique `Idempotency-Key`. It rechecks current stock and prices, simulates payment, creates an order, reduces inventory, and empties the cart atomically. Repeating a successful request with the same key returns the existing order without charging or decrementing stock again. To test a decline, set `simulate_payment_failure` to `true`; checkout returns `402` and leaves the cart and inventory unchanged.
+If the agent requests checkout, the response has `approval_required: true`, an exact cart preview, and an approval fingerprint. Send that fingerprint back to explicitly approve or decline:
 
 ```bash
-curl -X POST http://localhost:8000/api/checkout \
+curl -X POST http://localhost:8000/api/agent/approve \
   -H 'Authorization: Bearer <access_token>' \
-  -H 'Idempotency-Key: checkout-demo-0001' \
   -H 'Content-Type: application/json' \
-  -d '{"confirm":true}'
+  -d '{"thread_id":"product-search-1","approved":true,"fingerprint":"<fingerprint-from-preview>"}'
 ```
 
-To remove a cart line instead of checking out, use `DELETE /api/cart/items/{product_id}` with the same bearer token.
+If the cart changes after preview, approval is rejected and the customer must review the new cart. The MCP server is launched by the agent as a subprocess; its product tool reads verified catalog fields, while its resource/prompt provide policy/product-finder content. RAG results return document source names for grounded answers. All documents under `knowledge/` are explicitly synthetic training examples, not real commercial commitments.
 
-Passwords are hashed with Argon2. Access tokens expire after 30 minutes. Customer and order lookups require authentication and are restricted to the signed-in customer. The seeded passwords are for synthetic local data only. Compose supplies a development JWT secret by default; set a random `JWT_SECRET_KEY` of at least 32 characters in `.env` before using this outside local learning. Compose binds both services to localhost; do not expose these endpoints to an untrusted network.
+The chat response includes a `thread_id`; pass it on later chat requests to continue that customer's conversation. The agent's high-level turn is: authenticate → load/build the customer-scoped graph → ask the model for a response or tool call → validate and execute tools → return the answer or pause for approval. Product/order/cart facts come from database tools; policy answers come from retrieved documents. MCP is not required for every tool call.
 
-## Local Python setup
-
-Use Python 3.12, then install dependencies and set `DATABASE_URL` as shown in `.env.example`. Start PostgreSQL with `docker compose up -d db`, then run:
+Index or refresh those documents after configuring `OPENAI_API_KEY` and PostgreSQL/pgvector:
 
 ```bash
-python -m pip install -r requirements.txt
-export DATABASE_URL=postgresql+psycopg://commerce:commerce@localhost:5433/commerce
-export JWT_SECRET_KEY=replace-this-with-a-random-secret-at-least-32-characters-long
-python -m app.manage init
-uvicorn app.main:app --reload --no-access-log
+python -m app.rag.ingest
 ```
 
-`python -m app.manage init` creates any missing tables and loads sample data. `python -m app.manage seed` only loads missing sample records.
+## Data model and reset
 
-## Reset and recreate
-
-Reset permanently drops all tables and their data, recreates the schema, and inserts the sample dataset. The explicit `--yes` flag is required:
+Main tables: `customers`, `customer_credentials`, `products`, `orders`, `order_items`, `carts`, `cart_items`, and `checkout_requests`. Relationships and integrity constraints are enforced in PostgreSQL. `init` and `seed` preserve existing records; `reset --yes` destroys commerce data, agent checkpoints, and pgvector document tables before recreating and reseeding the commerce schema:
 
 ```bash
 python -m app.manage reset --yes
 ```
 
-For a complete local Docker reset, stop the stack and remove its named database volume with `docker compose down -v`, then start it again with `docker compose up --build`.
+The reset also removes indexed policy chunks; run `python -m app.rag.ingest` again to rebuild that index.
 
-## Data model
+For a complete local Docker reset, remove the Compose database volume and recreate it:
 
-- `customers`: unique email and customer contact fields.
-- `customer_credentials`: one-to-one customer password hashes, stored separately from profile data.
-- `products`: unique SKU, category, non-negative price and inventory.
-- `orders`: unique order number, customer foreign key, status, and order total.
-- `order_items`: order/product foreign keys, positive quantity, and purchase-time unit price.
-- `carts` and `cart_items`: one cart per customer, unique product lines, and positive quantities.
-- `checkout_requests`: unique per-customer idempotency keys linked to the resulting order.
+```bash
+docker compose down -v
+docker compose up --build
+```
 
-Foreign keys, uniqueness rules, and check constraints enforce core relationship and data-integrity requirements in the database. `POST /api/customers` registers a customer; `POST /api/auth/token` issues a JWT. Product filtering is public, while profile, order, cart, and checkout operations require a bearer token and enforce customer ownership.
+Reset is destructive. Do not point it at a database containing data you need.
 
 ## Tests and CI
 
+SQLite is used by default for fast API/agent-graph tests:
+
 ```bash
-python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-GitHub Actions provisions PostgreSQL 16 and runs the database initialization/reset command against it, then runs the API tests (which use isolated SQLite test databases) with Python 3.12.
+Run the integration suite against a dedicated PostgreSQL database whose name ends in `_test`. Set both variables so test fixtures and application-owned database clients use the same test database:
 
-Application logs are JSON lines written to stdout. Each API response includes an `X-Request-ID` that is also attached to request and business-event logs; request logs use route templates and omit raw URLs, customer emails, passwords, and tokens. Set `LOG_LEVEL` to `DEBUG`, `INFO`, `WARNING`, or `ERROR` to adjust verbosity. Uvicorn access logs are disabled to avoid logging raw paths.
+```bash
+createdb commerce_agentic_test
+export TEST_DATABASE_URL=postgresql+psycopg://commerce:commerce@localhost:5433/commerce_agentic_test
+export DATABASE_URL="$TEST_DATABASE_URL"
+python -m pytest -q
+```
 
-The status and roadmap above distinguish implemented components from planned technologies; the presence of a technology in the original requirements does not mean it is already implemented.
+The PostgreSQL suite covers concurrent checkout retries, last-item inventory conflicts, MCP subprocess discovery/invocation, and pgvector ingestion when the server has the `vector` extension installed. GitHub Actions uses the pgvector PostgreSQL image and runs the integration suite.
+
+## Evaluation
+
+`evaluation/golden_v1.json` is the versioned expected behavior set. Run its prompts against the live agent (requires a working DB, `OPENAI_API_KEY`, and indexed knowledge documents), then score the saved traces:
+
+```bash
+python -m app.evaluation run --customer-id 1 --output evaluation/runs.jsonl
+python -m app.evaluation score \
+  --runs evaluation/runs.jsonl \
+  --report evaluation/report.json
+```
+
+The scorer is deterministic and does not call an LLM judge. Review and update golden expectations when the intended tool behavior changes. Live OpenAI calls are optional and were not required for the local automated tests.
+
+Application logs are JSON lines written to stdout. API responses include an `X-Request-ID`. Set `LOG_LEVEL` to `DEBUG`, `INFO`, `WARNING`, or `ERROR`; Uvicorn access logs are disabled to avoid raw-path logging. Compose binds services to localhost; do not expose this learning app to an untrusted network.

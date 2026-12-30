@@ -63,6 +63,10 @@ class Product(Base):
     __table_args__ = (
         CheckConstraint("price >= 0", name="ck_products_price_nonnegative"),
         CheckConstraint("stock_quantity >= 0", name="ck_products_stock_nonnegative"),
+        CheckConstraint(
+            "speaker_count IS NULL OR speaker_count >= 0",
+            name="ck_products_speaker_count_nonnegative",
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -72,6 +76,7 @@ class Product(Base):
     category: Mapped[str] = mapped_column(String(100), index=True)
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     stock_quantity: Mapped[int] = mapped_column(Integer)
+    speaker_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

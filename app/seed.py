@@ -70,6 +70,15 @@ PRODUCTS = [
         "stock_quantity": 38,
     },
     {
+        "sku": "AUD-1003",
+        "name": "Four-Speaker Home Audio System",
+        "description": "Compact wired home audio system with four satellite speakers.",
+        "category": "Audio",
+        "price": Decimal("89.99"),
+        "stock_quantity": 12,
+        "speaker_count": 4,
+    },
+    {
         "sku": "CMP-2001",
         "name": "Everyday Laptop 14",
         "description": "14-inch laptop with 16 GB memory and 512 GB solid-state storage.",

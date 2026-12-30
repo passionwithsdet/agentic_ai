@@ -9,9 +9,9 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16
         env:
-          POSTGRES_DB: commerce
+          POSTGRES_DB: commerce_test
           POSTGRES_USER: commerce
           POSTGRES_PASSWORD: commerce
         ports:
@@ -22,7 +22,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql+psycopg://commerce:commerce@localhost:5432/commerce
+      DATABASE_URL: postgresql+psycopg://commerce:commerce@localhost:5432/commerce_test
+      TEST_DATABASE_URL: postgresql+psycopg://commerce:commerce@localhost:5432/commerce_test
       JWT_SECRET_KEY: integration-test-secret-at-least-32-characters
     steps:
       - uses: actions/checkout@v4

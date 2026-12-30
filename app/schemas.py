@@ -17,6 +17,7 @@ class ProductRead(BaseModel):
     category: str
     price: Decimal
     stock_quantity: int
+    speaker_count: int | None
 
 
 class CustomerRead(BaseModel):
@@ -87,6 +88,34 @@ class CartItemRead(BaseModel):
 class CartRead(BaseModel):
     items: list[CartItemRead]
     total_amount: Decimal
+
+
+class AgentChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    thread_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[a-zA-Z0-9_-]+$",
+    )
+
+
+class AgentApprovalRequest(BaseModel):
+    thread_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+    approved: bool
+    fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class AgentApprovalPreview(BaseModel):
+    fingerprint: str
+    cart: CartRead
+
+
+class AgentTurnRead(BaseModel):
+    thread_id: str
+    message: str
+    approval_required: bool = False
+    approval: AgentApprovalPreview | None = None
 
 
 class CheckoutRequestBody(BaseModel):

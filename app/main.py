@@ -1,33 +1,38 @@
 import logging
-from decimal import Decimal
 from time import perf_counter
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session
 
 from app.auth import get_current_customer
+from app.agent.runtime import (
+    AgentApprovalNotPending,
+    AgentConfigurationError,
+    AgentUnavailable,
+    run_agent_turn,
+)
 from app.database import get_db
 from app.logging_config import reset_request_id, set_request_id
 from app.models import (
-    Cart,
-    CartItem,
-    CheckoutRequest,
     Customer,
     CustomerCredential,
     Order,
-    OrderItem,
-    OrderStatus,
     Product,
 )
+from app.repositories.commerce import find_customer_order
 from app.schemas import (
     CartItemAdd,
     CartItemQuantity,
     CartItemRead,
     CartRead,
+    AgentApprovalRequest,
+    AgentChatRequest,
+    AgentTurnRead,
     CheckoutRequestBody,
     CustomerCreate,
     CustomerRead,
@@ -35,6 +40,10 @@ from app.schemas import (
     ProductRead,
     TokenRead,
 )
+from app.services import cart as cart_service
+from app.services.checkout import checkout as checkout_service
+from app.services.errors import CommerceError
+from app.services.products import search_products
 from app.security import (
     AuthConfigurationError,
     create_access_token,
@@ -49,6 +58,14 @@ app = FastAPI(
     version="0.1.0",
 )
 logger = logging.getLogger(__name__)
+
+
+@app.exception_handler(CommerceError)
+async def handle_commerce_error(_request: Request, error: CommerceError) -> JSONResponse:
+    return JSONResponse(
+        status_code=error.status_code,
+        content={"detail": error.detail},
+    )
 
 
 @app.middleware("http")
@@ -99,67 +116,75 @@ async def log_http_request(request: Request, call_next):
         reset_request_id(context_token)
 
 
-def _load_cart(db: Session, customer_id: int, *, for_update: bool = False) -> Cart | None:
-    query = (
-        select(Cart)
-        .where(Cart.customer_id == customer_id)
-        .options(selectinload(Cart.items).joinedload(CartItem.product))
-    )
-    if for_update:
-        query = query.with_for_update()
-    return db.scalar(query)
-
-
-def _get_or_create_cart(db: Session, customer_id: int) -> Cart:
-    cart = db.scalar(
-        select(Cart)
-        .where(Cart.customer_id == customer_id)
-        .options(selectinload(Cart.items))
-        .with_for_update()
-    )
-    if cart is None:
-        cart = Cart(customer_id=customer_id)
-        db.add(cart)
-        db.flush()
-    return cart
-
-
-def _cart_response(cart: Cart | None) -> CartRead:
-    items = [
-        CartItemRead(
-            product=ProductRead.model_validate(item.product),
-            quantity=item.quantity,
-            unit_price=item.product.price,
-            line_total=item.product.price * item.quantity,
-        )
-        for item in (cart.items if cart is not None else [])
-    ]
-    return CartRead(
-        items=items,
-        total_amount=sum((item.line_total for item in items), start=Decimal("0.00")),
-    )
-
-
-def _find_checkout(
-    db: Session, customer_id: int, idempotency_key: str
-) -> Order | None:
-    return db.scalar(
-        select(Order)
-        .join(CheckoutRequest, CheckoutRequest.order_id == Order.id)
-        .where(
-            CheckoutRequest.customer_id == customer_id,
-            CheckoutRequest.idempotency_key == idempotency_key,
-        )
-        .options(
-            joinedload(Order.customer),
-            selectinload(Order.items).joinedload(OrderItem.product),
-        )
-    )
-
-
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.post("/api/agent/chat", response_model=AgentTurnRead)
+async def agent_chat(
+    payload: AgentChatRequest,
+    current_customer: Customer = Depends(get_current_customer),
+) -> AgentTurnRead:
+    try:
+        turn = await run_agent_turn(
+            current_customer.id,
+            payload.thread_id,
+            message=payload.message,
+        )
+    except AgentConfigurationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+    except AgentUnavailable as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+    return AgentTurnRead(
+        thread_id=turn.thread_id,
+        message=turn.message,
+        approval_required=turn.approval_required,
+        approval=turn.approval,
+    )
+
+
+@app.post("/api/agent/approve", response_model=AgentTurnRead)
+async def agent_approve(
+    payload: AgentApprovalRequest,
+    current_customer: Customer = Depends(get_current_customer),
+) -> AgentTurnRead:
+    try:
+        turn = await run_agent_turn(
+            current_customer.id,
+            payload.thread_id,
+            approval={
+                "approved": payload.approved,
+                "fingerprint": payload.fingerprint,
+            },
+        )
+    except AgentConfigurationError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+    except AgentUnavailable as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(error),
+        ) from error
+    except AgentApprovalNotPending as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        ) from error
+    return AgentTurnRead(
+        thread_id=turn.thread_id,
+        message=turn.message,
+        approval_required=turn.approval_required,
+        approval=turn.approval,
+    )
 
 
 @app.post(
@@ -243,14 +268,19 @@ def login(
 def list_products(
     category: str | None = None,
     max_price: float | None = Query(default=None, ge=0),
+    speaker_count: int | None = Query(default=None, ge=0),
+    keywords: str | None = None,
+    limit: int = Query(default=20, ge=1, le=50),
     db: Session = Depends(get_db),
 ) -> list[Product]:
-    query = select(Product).order_by(Product.id)
-    if category:
-        query = query.where(Product.category.ilike(category))
-    if max_price is not None:
-        query = query.where(Product.price <= max_price)
-    return list(db.scalars(query).all())
+    return search_products(
+        db,
+        category=category,
+        max_price=max_price,
+        speaker_count=speaker_count,
+        keywords=keywords,
+        limit=limit,
+    )
 
 
 @app.get("/api/cart", response_model=CartRead)
@@ -258,7 +288,7 @@ def get_cart(
     current_customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ) -> CartRead:
-    return _cart_response(_load_cart(db, current_customer.id))
+    return cart_service.get_customer_cart(db, current_customer.id)
 
 
 @app.post("/api/cart/items", response_model=CartRead)
@@ -267,47 +297,9 @@ def add_cart_item(
     current_customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ) -> CartRead:
-    cart = _get_or_create_cart(db, current_customer.id)
-    product = db.scalar(
-        select(Product)
-        .where(Product.id == payload.product_id)
-        .with_for_update()
+    return cart_service.add_item(
+        db, current_customer.id, payload.product_id, payload.quantity
     )
-    if product is None:
-        raise HTTPException(status_code=404, detail="Product not found")
-
-    item = next(
-        (item for item in cart.items if item.product_id == product.id),
-        None,
-    )
-    new_quantity = payload.quantity + (item.quantity if item is not None else 0)
-    if new_quantity > product.stock_quantity:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Requested quantity exceeds available inventory",
-        )
-
-    if item is None:
-        db.add(CartItem(cart=cart, product=product, quantity=payload.quantity))
-    else:
-        item.quantity = new_quantity
-    try:
-        db.commit()
-    except IntegrityError as error:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Cart changed concurrently; retry the request",
-        ) from error
-    logger.info(
-        "cart item added",
-        extra={
-            "event": "cart_item_added",
-            "product_id": product.id,
-            "quantity": new_quantity,
-        },
-    )
-    return _cart_response(_load_cart(db, current_customer.id))
 
 
 @app.put("/api/cart/items/{product_id}", response_model=CartRead)
@@ -317,38 +309,9 @@ def set_cart_item_quantity(
     current_customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ) -> CartRead:
-    cart = _load_cart(db, current_customer.id, for_update=True)
-    if cart is None:
-        raise HTTPException(status_code=404, detail="Cart item not found")
-    item = next(
-        (item for item in cart.items if item.product_id == product_id),
-        None,
+    return cart_service.set_item_quantity(
+        db, current_customer.id, product_id, payload.quantity
     )
-    if item is None:
-        raise HTTPException(status_code=404, detail="Cart item not found")
-
-    product = db.scalar(
-        select(Product).where(Product.id == product_id).with_for_update()
-    )
-    if product is None:
-        raise HTTPException(status_code=404, detail="Product not found")
-    if payload.quantity > product.stock_quantity:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Requested quantity exceeds available inventory",
-        )
-
-    item.quantity = payload.quantity
-    db.commit()
-    logger.info(
-        "cart item quantity changed",
-        extra={
-            "event": "cart_item_quantity_changed",
-            "product_id": product.id,
-            "quantity": item.quantity,
-        },
-    )
-    return _cart_response(_load_cart(db, current_customer.id))
 
 
 @app.delete(
@@ -360,21 +323,7 @@ def remove_cart_item(
     current_customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ) -> Response:
-    cart = _load_cart(db, current_customer.id, for_update=True)
-    if cart is None:
-        raise HTTPException(status_code=404, detail="Cart item not found")
-    item = next(
-        (item for item in cart.items if item.product_id == product_id),
-        None,
-    )
-    if item is None:
-        raise HTTPException(status_code=404, detail="Cart item not found")
-    db.delete(item)
-    db.commit()
-    logger.info(
-        "cart item removed",
-        extra={"event": "cart_item_removed", "product_id": product_id},
-    )
+    cart_service.remove_item(db, current_customer.id, product_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -387,152 +336,13 @@ def checkout(
     current_customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ) -> Order:
-    existing_order = _find_checkout(db, current_customer.id, idempotency_key)
-    if existing_order is not None:
-        logger.info(
-            "checkout retry returned existing order",
-            extra={"event": "checkout_replayed", "result": "existing_order"},
-        )
-        return existing_order
-    if not payload.confirm:
-        logger.warning(
-            "checkout rejected without explicit confirmation",
-            extra={"event": "checkout_rejected", "result": "confirmation_required"},
-        )
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Set confirm=true to place this order",
-        )
-
-    cart = db.scalar(
-        select(Cart)
-        .where(Cart.customer_id == current_customer.id)
-        .options(selectinload(Cart.items))
-        .with_for_update()
+    return checkout_service(
+        db,
+        current_customer,
+        idempotency_key,
+        confirmed=payload.confirm,
+        simulate_payment_failure=payload.simulate_payment_failure,
     )
-    # A previous request may have completed while this request waited for the cart lock.
-    existing_order = _find_checkout(db, current_customer.id, idempotency_key)
-    if existing_order is not None:
-        logger.info(
-            "concurrent checkout retry returned existing order",
-            extra={"event": "checkout_replayed", "result": "existing_order"},
-        )
-        return existing_order
-    if cart is None or not cart.items:
-        logger.warning(
-            "checkout rejected for empty cart",
-            extra={"event": "checkout_rejected", "result": "empty_cart"},
-        )
-        raise HTTPException(status_code=409, detail="Cart is empty")
-
-    product_ids = sorted(item.product_id for item in cart.items)
-    products = db.scalars(
-        select(Product)
-        .where(Product.id.in_(product_ids))
-        .order_by(Product.id)
-        .with_for_update()
-    ).all()
-    products_by_id = {product.id: product for product in products}
-    for item in cart.items:
-        product = products_by_id.get(item.product_id)
-        if product is None:
-            logger.warning(
-                "checkout rejected for unavailable product",
-                extra={
-                    "event": "checkout_rejected",
-                    "result": "product_unavailable",
-                },
-            )
-            raise HTTPException(status_code=409, detail="A cart product is unavailable")
-        if item.quantity > product.stock_quantity:
-            logger.warning(
-                "checkout rejected for insufficient inventory",
-                extra={
-                    "event": "checkout_rejected",
-                    "result": "insufficient_inventory",
-                    "product_id": product.id,
-                },
-            )
-            raise HTTPException(
-                status_code=409,
-                detail=f"Insufficient inventory for product {product.sku}",
-            )
-
-    if payload.simulate_payment_failure:
-        logger.warning(
-            "simulated payment declined",
-            extra={"event": "checkout_payment", "result": "declined"},
-        )
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="Simulated payment was declined; the cart was not changed",
-        )
-
-    total_amount = sum(
-        (
-            products_by_id[item.product_id].price * item.quantity
-            for item in cart.items
-        ),
-        start=Decimal("0.00"),
-    )
-    order = Order(
-        order_number=f"ORD-{uuid4().hex[:12].upper()}",
-        customer=current_customer,
-        status=OrderStatus.PROCESSING,
-        total_amount=total_amount,
-        items=[
-            OrderItem(
-                product=products_by_id[item.product_id],
-                quantity=item.quantity,
-                unit_price=products_by_id[item.product_id].price,
-            )
-            for item in cart.items
-        ],
-    )
-    for item in cart.items:
-        products_by_id[item.product_id].stock_quantity -= item.quantity
-    cart.items.clear()
-    db.add(order)
-    db.flush()
-    db.add(
-        CheckoutRequest(
-            customer_id=current_customer.id,
-            idempotency_key=idempotency_key,
-            order_id=order.id,
-        )
-    )
-    try:
-        db.commit()
-    except IntegrityError as error:
-        db.rollback()
-        existing_order = _find_checkout(db, current_customer.id, idempotency_key)
-        if existing_order is not None:
-            logger.info(
-                "checkout retry returned existing order",
-                extra={"event": "checkout_replayed", "result": "existing_order"},
-            )
-            return existing_order
-        logger.warning(
-            "checkout transaction conflicted",
-            extra={"event": "checkout_rejected", "result": "transaction_conflict"},
-        )
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Checkout conflicted with another update; retry with the same idempotency key",
-        ) from error
-
-    order = _find_checkout(db, current_customer.id, idempotency_key)
-    if order is None:
-        raise RuntimeError("Checkout committed without an associated order")
-    logger.info(
-        "checkout completed",
-        extra={
-            "event": "checkout_completed",
-            "result": "order_created",
-            "item_count": len(order.items),
-        },
-    )
-    return order
 
 
 @app.get("/api/customers/{email}", response_model=CustomerRead)
@@ -551,17 +361,7 @@ def get_order(
     current_customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db),
 ) -> Order:
-    order = db.scalar(
-        select(Order)
-        .where(
-            Order.order_number == order_number,
-            Order.customer_id == current_customer.id,
-        )
-        .options(
-            joinedload(Order.customer),
-            selectinload(Order.items).joinedload(OrderItem.product),
-        )
-    )
+    order = find_customer_order(db, current_customer.id, order_number)
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found")
     return order
